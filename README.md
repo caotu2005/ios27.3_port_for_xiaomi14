@@ -4,6 +4,9 @@ Dự án nghiên cứu / Proof-of-Concept port **iOS 27.3 (`24C69`, `iPhone19,2`
 
 > **Trạng thái dự án:** Ngừng phát triển (Archived Proof-of-Concept ở phiên bản `pure-ios-27.3-v4.0`). Mã nguồn được mở theo giấy phép **GPL-3.0-or-later** (kế thừa từ thượng nguồn [tiann/iDroid](https://github.com/tiann/iDroid)) để cộng đồng tham khảo hoặc phát triển tiếp.
 
+### Tải xuống bản đóng gói sẵn (Prebuilt Full-Super DSU `v4.0`)
+- **Google Drive:** [**iosport-27.3-native-dsu.zip**](https://drive.google.com/file/d/1Ka8ywIbrXvtsBSIfe-4mklJ_CVEDRNmj/view?usp=drivesdk) (`~12.58 GiB` / `13,506,781,612` bytes — gồm `system.img` + `vendor.img` + `product.img` cho Xiaomi 14 `houji`).
+
 ---
 
 ## 1. Kiến trúc hệ thống (`pure-ios-27.3-v4.0` Full-Super DSU)
@@ -55,12 +58,12 @@ Linux 6.1.157 (boot.img gốc của Xiaomi 14 — không chỉnh sửa)
 5. Cài đặt ứng dụng **[DSU Sideloader](https://github.com/VegaBobo/DSU-Sideloader/releases)** trên Xiaomi 14.
 
 ### Các bước cài đặt chi tiết
-1. **Chép gói ROM DSU vào điện thoại**:
-   - Nếu đã đóng gói ra file `D:\iosport\iosport-27.3-native-dsu.zip` (~13.5 GB), cắm cáp USB và chạy lệnh:
+1. **Tải và chép gói ROM DSU vào điện thoại**:
+   - Tải trực tiếp gói dựng sẵn [**iosport-27.3-native-dsu.zip (Google Drive)**](https://drive.google.com/file/d/1Ka8ywIbrXvtsBSIfe-4mklJ_CVEDRNmj/view?usp=drivesdk) vào thư mục `Download` trên Xiaomi 14.
+   - *(Hoặc nếu tự đóng gói trên máy tính ra `D:\iosport\iosport-27.3-native-dsu.zip`, cắm cáp USB và đẩy sang máy bằng lệnh)*:
      ```powershell
      .\scripts\adb_helper.ps1 -PushDsu
      ```
-     *(Hoặc chép thủ công file `iosport-27.3-native-dsu.zip` vào thư mục `Download` trên bộ nhớ điện thoại).*
 2. **Thiết lập quyền cho DSU Sideloader**:
    - **Nếu máy có Root (Magisk / KernelSU / APatch)** hoặc **Shizuku**: Cấp quyền Root hoặc Shizuku trực tiếp trong phần cài đặt của DSU Sideloader.
    - **Nếu máy không Root**: Để chế độ mặc định (ADB), lát nữa app sẽ tạo sẵn 1 dòng lệnh `adb shell ...` để bạn chạy trên máy tính.
