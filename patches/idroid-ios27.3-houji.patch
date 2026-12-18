@@ -1,0 +1,936 @@
+diff --git a/kernel/bsd_net.cpp b/kernel/bsd_net.cpp
+index 9da8720..f969bc5 100644
+--- a/kernel/bsd_net.cpp
++++ b/kernel/bsd_net.cpp
+@@ -3342,26 +3342,30 @@ bool network_v4_matches_source() {
+ // the replaced inode. The kevent timer thread also samples the route in
+ // case the panel is absent or has stopped publishing.
+ size_t read_host_dns4_list(uint32_t out[4]) {
+-  if (!dns_publisher_alive() || !network_v4_matches_source()) return 0;
++  if (!network_v4_matches_source()) return 0;
+   size_t n = 0;
++  auto push_v4 = [&](uint32_t addr_be) {
++    if (n >= 4) return;
++    uint32_t h = ntohl(addr_be);
++    if (h == 0 || (h >> 24) == 127) return;
++    for (size_t i = 0; i < n; ++i)
++      if (out[i] == addr_be) return;
++    out[n++] = addr_be;
++  };
+   char dns_path[path::kMax + 32];
+   snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
+-  FILE* f = fopen(dns_path, "r");
+-  if (!f) return 0;
+-  char line[128];
+-  while (n < 4 && fgets(line, sizeof line, f)) {
+-    char ip[96];
+-    if (sscanf(line, " %95s", ip) != 1) continue;
+-    in_addr v4{};
+-    if (inet_pton(AF_INET, ip, &v4) != 1) continue;
+-    uint32_t h = ntohl(v4.s_addr);
+-    if (h == 0 || (h >> 24) == 127) continue;
+-    bool dup = false;
+-    for (size_t i = 0; i < n; ++i)
+-      if (out[i] == v4.s_addr) { dup = true; break; }
+-    if (!dup) out[n++] = v4.s_addr;
++  if (FILE* f = fopen(dns_path, "r")) {
++    char line[128];
++    while (n < 4 && fgets(line, sizeof line, f)) {
++      char ip[96];
++      if (sscanf(line, " %95s", ip) != 1) continue;
++      in_addr v4{};
++      if (inet_pton(AF_INET, ip, &v4) == 1) push_v4(v4.s_addr);
++    }
++    fclose(f);
+   }
+-  fclose(f);
++  push_v4(htonl(0x01010101u));  // 1.1.1.1
++  push_v4(htonl(0x08080808u));  // 8.8.8.8
+   return n;
+ }
+ 
+@@ -3668,18 +3672,15 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t
+   // Only a standalone root without the app's file uses /etc/resolv.conf.
+   char dns_path[path::kMax + 32];
+   snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
+-  if (access(dns_path, F_OK) == 0) {
+-    if (dns_publisher_alive()) {
+-      if (FILE* f = fopen(dns_path, "r")) {
+-        char line[128];
+-        while (nservers < 4 && fgets(line, sizeof line, f)) {
+-          char ip[96];
+-          if (sscanf(line, " %95s", ip) == 1) add_server(ip);
+-        }
+-        fclose(f);
+-      }
++  if (FILE* f = fopen(dns_path, "r")) {
++    char line[128];
++    while (nservers < 4 && fgets(line, sizeof line, f)) {
++      char ip[96];
++      if (sscanf(line, " %95s", ip) == 1) add_server(ip);
+     }
+-  } else if (errno == ENOENT) {
++    fclose(f);
++  }
++  if (nservers < 4) {
+     if (FILE* f = fopen("/etc/resolv.conf", "r")) {
+       char line[256];
+       while (nservers < 4 && fgets(line, sizeof line, f)) {
+@@ -3690,6 +3691,10 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t
+       fclose(f);
+     }
+   }
++  if (nservers < 4 && net_ipv4_source() != 0) {
++    add_server("1.1.1.1");
++    add_server("8.8.8.8");
++  }
+   if (nservers == 0) return;
+ 
+   uint8_t pkt[512];
+@@ -4132,10 +4137,10 @@ Sys resolve4(const uint64_t* a) {
+     query_dnsproxyd_stream(fd, name, a[5], stage, stage_cap, &out_len);
+   }
+   close(fd);
+-  // Only an unreachable resolver socket falls back: a connected dnsproxyd that
+-  // answers nothing (a negative answer, or strict Private DNS refusing plain
+-  // queries) is Android's answer to respect, not a cue to retry over UDP.
+-  if (!used_android_dns) {
++  // In Bare-Init mode without system_server/ConnectivityService, netd's /dev/socket/dnsproxyd
++  // accepts connections but has no configured network resolvers and returns out_len == 0;
++  // fall back cleanly to direct UDP DNS via network-dns + 1.1.1.1/8.8.8.8.
++  if (!used_android_dns || out_len == 0) {
+     resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
+   }
+   if (out_len && !copy_out(a[2], stage, out_len)) return Sys::fail(d::EFAULT_);
+diff --git a/kernel/bsd_sysctl.cpp b/kernel/bsd_sysctl.cpp
+index 7e32475..f7af177 100644
+--- a/kernel/bsd_sysctl.cpp
++++ b/kernel/bsd_sysctl.cpp
+@@ -334,7 +334,7 @@ constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followe
+ constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
+ constexpr char kResolve4Name[] = "net.idroid.resolve4";
+ constexpr char kGradeCpuTypeName[] = "kern.grade_cputype";
+-constexpr int kGradeCpuType = 0x1ffa;  // its OID (sysctl.name2oid), as libc's sysctlbyname asks
++constexpr int kGradeCpuType = 0x1ff8;  // its OID (sysctl.name2oid), as libc's sysctlbyname asks
+ 
+ // kern.grade_cputype: newp is a {cpu_type_t, cpu_subtype_t} pair, oldp an int, the grade the
+ // kernel would give a Mach-O of that architecture when it picks a slice to exec (0: it does not
+diff --git a/kernel/hostlink.cpp b/kernel/hostlink.cpp
+index 707e637..a2c8539 100644
+--- a/kernel/hostlink.cpp
++++ b/kernel/hostlink.cpp
+@@ -494,6 +494,8 @@ int accept_link(int ls, bool unix_socket) {
+     int one = 1;
+     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+   }
++  int sndbuf = 16 * 1024 * 1024;
++  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
+   return fd;
+ }
+ 
+@@ -953,6 +955,8 @@ int listen_unix(const char* path, const char* name, int backlog) {
+     if (fd >= 0) close(fd);
+     return -1;
+   }
++  int sndbuf = 16 * 1024 * 1024;
++  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
+   return fd;
+ }
+ 
+diff --git a/kernel/hostlink.h b/kernel/hostlink.h
+index c7c6e91..de03c06 100644
+--- a/kernel/hostlink.h
++++ b/kernel/hostlink.h
+@@ -194,7 +194,7 @@ struct Picture {
+   bool rgba16f;
+   bool bgr10xr = false;  // 10-bit extended-range BGR in 32 bits (MTLPixelFormatBGR10_XR)
+ };
+-inline constexpr int kMaxFps = 30;
++inline constexpr int kMaxFps = 120;
+ void set_scanout(bool (*lock)(Picture*), void (*unlock)());
+ // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
+ // that takes those too reads it.
+diff --git a/kernel/loader.cpp b/kernel/loader.cpp
+index 7d4d96b..64c3173 100644
+--- a/kernel/loader.cpp
++++ b/kernel/loader.cpp
+@@ -401,6 +401,154 @@ void set_counter_rate() {
+   for (uint64_t a : known->ticks_per_second) put(a, rate);
+ }
+ 
++// Runtime QuartzCore & FrontBoardServices fixes for iOS 27.3 (24C69, iPhone19,2
++// arm64e_x1 cache uuid cba2f78139bd361c9339d4705084bac3), applied in-memory at
++// shared-cache map time so existing /data/ios27/root installs receive them immediately:
++// 1. QuartzCore query_displays (0x184375944): extend CASGetDisplays boot retry
++//    budget from 5 s (add x21, x0, x19) to 40 s (add x21, x19, x0, lsl #3).
++// 2. CA::OGL::Context::push_surface (0x1842efb40): call track_surface
++//    (0x184394bd8) on the not-found branch instead of asserting at ogl-context.cpp:1309.
++// 3. QuartzCore deep-framebuffer init (0x1843a89a0): force g_deep_framebuffer = 0
++//    (mov w0, #0) from tick 0 so backboardd composites into 8-bit single-plane 'BGRA'
++//    (format 80) instead of 10-bit 'w30r' (550) / 2-plane 'b3a8' (554), unlocking
++//    120Hz hardware GPU backboardd + Liquid Glass and eliminating 10-bit glare.
++// 4. QuartzCore CADisplay client flags (0x184379118): set bit 3 (orr x9, x9, #8) on
++//    the display flags sent to apps so UIKit keeps Display P3 gamut traits and loads
++//    all P3-thinned button & Liquid Glass assets while WindowServer stays 8-bit BGRA.
++// 5. QuartzCore CAEnableMedina init (0x1845ce500): return immediately (ret) so T8160
++//    (iPhone19,2) keeps Core Animation's own camera/mic privacy indicator layers
++//    instead of querying missing ExclaveOS SILManager pipe at SpringBoard's first commit.
++// 6. FrontBoardServices _FBSSnapshot (0x1a84d3790): pass standard gamut (mov w2, #0
++//    for kCASnapshotFormatWideGamut) so wallpaper & switcher snapshots use 8-bit BGRA
++//    instead of transparent 2-plane 'b3a8'.
++// 7. QuartzCore CAMetalContextCreate (0x1846556a8, non-Metal processes only): return
++//    NULL immediately instead of polling IOAcceleratorES for 30 s when excluded via --gpu-not.
++void apply_runtime_24c69_fixes(bool has_metal) {
++  static const uint8_t kUuid24C69[16] = {
++      0xcb, 0xa2, 0xf7, 0x81, 0x39, 0xbd, 0x36, 0x1c,
++      0x93, 0x39, 0xd4, 0x70, 0x50, 0x84, 0xba, 0xc3,
++  };
++  if (memcmp(g_cache.uuid, kUuid24C69, sizeof kUuid24C69) != 0) return;
++
++  int applied = 0;
++  constexpr uint64_t kQueryDisplaysAddr = 0x184375944ull;
++  if (vm::range_in_guest(kQueryDisplaysAddr, 4) && !vm::is_free(kQueryDisplaysAddr, 4)) {
++    auto* p = reinterpret_cast<uint32_t*>(kQueryDisplaysAddr);
++    if (*p == 0x8B130015u) {
++      const uint32_t patched = 0x8B000E75u;  // add x21, x19, x0, lsl #3 (40 s)
++      if (vm::write_code(kQueryDisplaysAddr, &patched, 4)) ++applied;
++    }
++  }
++
++  constexpr uint64_t kPushSurfaceAddr = 0x1842EFB40ull;
++  if (vm::range_in_guest(kPushSurfaceAddr, 16) && !vm::is_free(kPushSurfaceAddr, 16)) {
++    auto* p = reinterpret_cast<uint32_t*>(kPushSurfaceAddr);
++    if (p[0] == 0xD0337B48u && p[1] == 0xF947ED08u &&
++        p[2] == 0xB100051Fu && p[3] == 0x54000B01u) {
++      const uint32_t patched[4] = {
++          0xAA1503E0u,  // mov x0, x21 (Context*)
++          0xAA1403E1u,  // mov x1, x20 (Surface*)
++          0x94029424u,  // bl  CA::OGL::Context::track_surface (0x184394bd8)
++          0x1400000Bu,  // b   found (0x1842efb78)
++      };
++      if (vm::write_code(kPushSurfaceAddr, patched, sizeof patched)) ++applied;
++    }
++  }
++
++  constexpr uint64_t kDeepFbInitAddr = 0x1843A89A0ull;
++  if (vm::range_in_guest(kDeepFbInitAddr, 4) && !vm::is_free(kDeepFbInitAddr, 4)) {
++    auto* p = reinterpret_cast<uint32_t*>(kDeepFbInitAddr);
++    if (*p == 0x94F6BFACu) {
++      const uint32_t patched = 0x52800000u;  // mov w0, #0 -> g_deep_framebuffer = 0 (8-bit BGRA)
++      if (vm::write_code(kDeepFbInitAddr, &patched, 4)) ++applied;
++    }
++  }
++
++  // Force CADeviceUseCIF10() (0x1842ED8D4) -> 0 across all 27 QuartzCore callers so
++  // backboardd never upgrades CA Framebuffer or IOSurface snapshots to 10-bit 'w30r' / 2-plane 'b3a8'.
++  constexpr uint64_t kUseCif10Addr = 0x1842ED8D4ull;
++  if (vm::range_in_guest(kUseCif10Addr, 8) && !vm::is_free(kUseCif10Addr, 8)) {
++    auto* p = reinterpret_cast<uint32_t*>(kUseCif10Addr);
++    if (p[0] == 0xB034FD28u && p[1] == 0xF9416508u) {
++      const uint32_t patched[2] = {0x52800000u, 0xD65F03C0u};  // mov w0, #0; ret
++      if (vm::write_code(kUseCif10Addr, patched, sizeof patched)) ++applied;
++    }
++  }
++
++  // Force CAEnableDeepFramebuffer() helper (0x1842ED87C) -> 0 before cfprefsd is up.
++  constexpr uint64_t kEnableDeepFbFnAddr = 0x1842ED87Cull;
++  if (vm::range_in_guest(kEnableDeepFbFnAddr, 8) && !vm::is_free(kEnableDeepFbFnAddr, 8)) {
++    auto* p = reinterpret_cast<uint32_t*>(kEnableDeepFbFnAddr);
++    if (p[0] == 0xF0337B48u && p[1] == 0xF943ED08u) {
++      const uint32_t patched[2] = {0x52800000u, 0xD65F03C0u};  // mov w0, #0; ret
++      if (vm::write_code(kEnableDeepFbFnAddr, patched, sizeof patched)) ++applied;
++    }
++  }
++
++  // Force CA::WindowServer::Display::default_pixel_format() (0x1842ED284) -> 'BGRA' (0x42475241,
++  // Metal format 80) from frame 0 so Turnip+GPU-bb composites at native 120Hz with Liquid Glass.
++  constexpr uint64_t kDefaultPixelFmtAddr = 0x1842ED284ull;
++  if (vm::range_in_guest(kDefaultPixelFmtAddr, 12) && !vm::is_free(kDefaultPixelFmtAddr, 12)) {
++    auto* p = reinterpret_cast<uint32_t*>(kDefaultPixelFmtAddr);
++    if (p[0] == 0xD503237Fu && p[1] == 0x6DBC23E9u && p[2] == 0xA90157F6u) {
++      const uint32_t patched[3] = {
++          0x528A4820u,  // movz w0, #0x5241 ('RA')
++          0x72A848E0u,  // movk w0, #0x4247, lsl #16 ('BG')
++          0xD65F03C0u,  // ret
++      };
++      if (vm::write_code(kDefaultPixelFmtAddr, patched, sizeof patched)) ++applied;
++    }
++  }
++
++  constexpr uint64_t kDisplayP3FlagsAddr = 0x184379118ull;
++  if (vm::range_in_guest(kDisplayP3FlagsAddr, 16) && !vm::is_free(kDisplayP3FlagsAddr, 16)) {
++    auto* p = reinterpret_cast<uint32_t*>(kDisplayP3FlagsAddr);
++    if (p[0] == 0xB942B109u && p[1] == 0xB9229A89u &&
++        p[2] == 0xB942B509u && p[3] == 0xB9229E89u) {
++      const uint32_t patched[4] = {
++          0xF9415909u,  // ldr x9, [x8, #688]
++          0xB27D0129u,  // orr x9, x9, #8 (Display P3 gamut bit for client apps)
++          0xF9114E89u,  // str x9, [x20, #8856]
++          0xD503201Fu,  // nop
++      };
++      if (vm::write_code(kDisplayP3FlagsAddr, patched, sizeof patched)) ++applied;
++    }
++  }
++
++  constexpr uint64_t kMedinaInitAddr = 0x1845CE500ull;
++  if (vm::range_in_guest(kMedinaInitAddr, 4) && !vm::is_free(kMedinaInitAddr, 4)) {
++    auto* p = reinterpret_cast<uint32_t*>(kMedinaInitAddr);
++    if (*p == 0xD503237Fu) {
++      const uint32_t patched = 0xD65F03C0u;  // ret -> g_enable_medina = 0
++      if (vm::write_code(kMedinaInitAddr, &patched, 4)) ++applied;
++    }
++  }
++
++  constexpr uint64_t kFbsSnapshotWideAddr = 0x1A84D3790ull;
++  if (vm::range_in_guest(kFbsSnapshotWideAddr, 4) && !vm::is_free(kFbsSnapshotWideAddr, 4)) {
++    auto* p = reinterpret_cast<uint32_t*>(kFbsSnapshotWideAddr);
++    if (*p == 0x1A9F17E2u) {
++      const uint32_t patched = 0x52800002u;  // mov w2, #0 (standard 8-bit BGRA snapshot)
++      if (vm::write_code(kFbsSnapshotWideAddr, &patched, 4)) ++applied;
++    }
++  }
++
++  if (!has_metal) {
++    constexpr uint64_t kMetalCtxCreateAddr = 0x1846556A8ull;
++    if (vm::range_in_guest(kMetalCtxCreateAddr, 8) && !vm::is_free(kMetalCtxCreateAddr, 8)) {
++      auto* p = reinterpret_cast<uint32_t*>(kMetalCtxCreateAddr);
++      if (p[0] == 0xD503237Fu && p[1] == 0xA9BE4FF4u) {
++        const uint32_t patched[2] = {0xD2800000u, 0xD65F03C0u};  // mov x0, #0; ret
++        if (vm::write_code(kMetalCtxCreateAddr, patched, sizeof patched)) ++applied;
++      }
++    }
++  }
++
++  if (applied > 0) {
++    logf("ikernel: applied %d runtime 24C69 QuartzCore/FBS fixes (metal=%d)", applied, has_metal ? 1 : 0);
++  }
++}
++
+ constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
+ constexpr uint32_t kMrsTpidrMask = 0xFFFFFFE0u;
+ constexpr uint32_t kMrsTpidrEl0 = 0xD53BD040u;       // mrs xN, tpidr_el0
+@@ -780,6 +928,7 @@ void map_shared_cache(const char* guest_dir) {
+   g_cache_cpu_apps = needs_cpu_apps();
+   if (g_cache_cpu_apps) apply_cache_words(host, "idroid-cpu-apps");
+   if (identity::phone()) set_counter_rate();
++  apply_runtime_24c69_fixes(g_cache_metal);
+   patch_shared_cache_fast_svc();
+   make_dynamic_region(guest_dir);
+   reserve_pacga_regions();
+diff --git a/kernel/wifi.cpp b/kernel/wifi.cpp
+index fb555c1..bfb31ee 100644
+--- a/kernel/wifi.cpp
++++ b/kernel/wifi.cpp
+@@ -19,9 +19,11 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <cstdio>
+ #include <cstring>
+ #include <mutex>
+ #include <new>
++#include <string>
+ #include <vector>
+ 
+ #include "darwin.h"
+@@ -229,7 +231,7 @@ Report default_fallback_report() {
+   r.rssi = -55;
+   r.frequency = 5180;
+   r.link_speed = 866;
+-  static constexpr char kDefaultSsid[] = "Android Wi-Fi";
++  static constexpr char kDefaultSsid[] = "Wi-Fi";
+   r.ssid_len = sizeof(kDefaultSsid) - 1;
+   memcpy(r.ssid, kDefaultSsid, r.ssid_len);
+   static constexpr uint8_t kDefaultBssid[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x02};
+@@ -565,8 +567,9 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
+   switch (req.req_type) {
+     case 12: {  // CARD_CAPABILITIES: raw bitmask bytes (no version prefix)
+       uint8_t bits[32] = {};
+-      // AES(2), AES_CCM(3), PMGT(6), SHPREAMBLE(9), SHSLOT(10), WPA2(14), WME(17), SGI20(19), SGI40(20).
+-      static constexpr uint8_t kCaps[] = {2, 3, 6, 9, 10, 14, 17, 19, 20};
++      // WPA(1), AES(2), AES_CCM(3), TKIP(4), PMGT(6), TXPMGT(7), SHPREAMBLE(9),
++      // SHSLOT(10), WPA1(13), WPA2(14), WME(17), SGI20(19), SGI40(20), MFP(22).
++      static constexpr uint8_t kCaps[] = {1, 2, 3, 4, 6, 7, 9, 10, 13, 14, 17, 19, 20, 22};
+       for (uint8_t bit : kCaps) bits[bit / 8] |= static_cast<uint8_t>(1u << (bit % 8));
+       if (!give_guest(req, bits, sizeof bits)) return Sys::fail(d::EFAULT_);
+       return Sys::ok();
+@@ -629,13 +632,13 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
+       return Sys::ok();
+     case 43:  // DRIVER_VERSION
+     case 44: {  // HARDWARE_VERSION
+-      char ver[256] = "iDroid Android Wi-Fi Bridge";
++      char ver[256] = "Apple Wi-Fi";
+       if (!give_guest(req, ver, sizeof ver)) return Sys::fail(d::EFAULT_);
+       return Sys::ok();
+     }
+     case 50:   // COUNTRY_CODE
+     case 51: { // COUNTRY_CODE (short form, 3 bytes)
+-      char cc[4] = "US";
++      char cc[4] = "VN";
+       if (!give_guest(req, cc, 3)) return Sys::fail(d::EFAULT_);
+       req.req_len = 2;
+       memcpy(gp<void>(arg), &req, sizeof req);
+@@ -845,9 +848,132 @@ Sys handle_set_a80211(const A80211Req& req) {
+       // Android owns the radio. Only report() can observe a power change.
+       // Echoing the request as POWER_CHANGED makes wifid reassert power in a loop.
+       return Sys::ok();
+-    case 20: {  // ASSOCIATE: report current host state
++    case 25:  // ASSOCIATE_MODE / WPA pre-join capability handshake on iOS 27.3 (24C69)
++      return Sys::ok();
++    case 20:    // ASSOCIATE (Open/WEP 0x290-byte layout on iOS 27.3, or classic <0x200 layout)
++    case 24: {  // ASSOCIATE_EXT (WPA2-PSK / WPA3-SAE 0x6e8-byte layout on iOS 27.3 24C69)
++      auto hex_encode = [](const uint8_t* bytes, size_t len) -> std::string {
++        static constexpr char kHex[] = "0123456789abcdef";
++        std::string out;
++        out.reserve(len * 2);
++        for (size_t i = 0; i < len; ++i) {
++          out.push_back(kHex[(bytes[i] >> 4) & 0xf]);
++          out.push_back(kHex[bytes[i] & 0xf]);
++        }
++        return out;
++      };
++      auto write_wifi_req_atomic = [](const char* path, const std::string& content) {
++        std::string tmp = std::string(path) + ".tmp";
++        int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++        if (wfd < 0) return;
++        const char* ptr = content.data();
++        size_t rem = content.size();
++        while (rem > 0) {
++          ssize_t w = write(wfd, ptr, rem);
++          if (w < 0 && errno == EINTR) continue;
++          if (w <= 0) break;
++          ptr += w;
++          rem -= static_cast<size_t>(w);
++        }
++        close(wfd);
++        rename(tmp.c_str(), path);
++      };
++
+       Report r{};
+       current(&r);
++
++      const size_t min_len = (req.req_type == 24) ? 0x90u : 0x40u;
++      if (req.req_data && req.req_len >= min_len &&
++          vm::range_in_guest(req.req_data, req.req_len)) {
++        const uint8_t* p = gp<uint8_t>(req.req_data);
++        uint16_t auth_lower = 0, auth_upper = 0;
++        uint32_t ssid_len = 0, key_len = 0, key_cipher = 0;
++        uint8_t ssid[32]{};
++        const uint8_t* key_bytes = p;
++
++        if (req.req_type == 24) {
++          // iOS 27.3 (24C69) IO80211 WPA2-PSK / WPA3-SAE 0x6e8-byte struct (0x28f87c610):
++          // +0x08 u16 auth_lower, +0x0C u16 auth_upper (8=WPA2-PSK, 64=WPA3-SAE),
++          // +0x1C u32 ssid_len, +0x20 ssid[32], +0x44 u32 key_len,
++          // +0x48 u32 key_cipher (3=32-byte raw PBKDF2 PMK, 10=ASCII passphrase), +0x50 key[64].
++          memcpy(&auth_lower, p + 0x08, 2);
++          memcpy(&auth_upper, p + 0x0C, 2);
++          memcpy(&ssid_len, p + 0x1C, 4);
++          ssid_len = std::min<uint32_t>(ssid_len, 32);
++          if (ssid_len) memcpy(ssid, p + 0x20, ssid_len);
++          memcpy(&key_len, p + 0x44, 4);
++          memcpy(&key_cipher, p + 0x48, 4);
++          uint32_t max_key = (req.req_len > 0x50) ? std::min<uint32_t>(64, req.req_len - 0x50) : 0;
++          key_len = std::min<uint32_t>(key_len, max_key);
++          key_bytes = (req.req_len > 0x50) ? (p + 0x50) : p;
++        } else if (req.req_len >= 0x200) {
++          // iOS 27.3 (24C69) IO80211 Open / WEP 0x290-byte struct (0x28f874a84):
++          // +0x04 u16 auth_lower, +0x0C u32 auth_upper, +0x10 u32 ssid_len, +0x14 ssid[32],
++          // +0x40 u32 key_len, +0x44 u32 key_cipher, +0x4C key[].
++          uint32_t auth_up32 = 0;
++          memcpy(&auth_lower, p + 0x04, 2);
++          memcpy(&auth_up32, p + 0x0C, 4);
++          auth_upper = static_cast<uint16_t>(auth_up32);
++          memcpy(&ssid_len, p + 0x10, 4);
++          ssid_len = std::min<uint32_t>(ssid_len, 32);
++          if (ssid_len) memcpy(ssid, p + 0x14, ssid_len);
++          memcpy(&key_len, p + 0x40, 4);
++          memcpy(&key_cipher, p + 0x44, 4);
++          uint32_t max_key = (req.req_len > 0x4C) ? std::min<uint32_t>(64, req.req_len - 0x4C) : 0;
++          key_len = std::min<uint32_t>(key_len, max_key);
++          key_bytes = (req.req_len > 0x4C) ? (p + 0x4C) : p;
++        } else {
++          memcpy(&auth_lower, p + 0x06, 2);
++          memcpy(&auth_upper, p + 0x08, 2);
++          memcpy(&ssid_len, p + 0x0C, 4);
++          ssid_len = std::min<uint32_t>(ssid_len, 32);
++          if (ssid_len) memcpy(ssid, p + 0x10, ssid_len);
++          memcpy(&key_len, p + 0x3C, 4);
++          uint32_t max_key = (req.req_len > 0x48) ? std::min<uint32_t>(64, req.req_len - 0x48) : 0;
++          key_len = std::min<uint32_t>(key_len, max_key);
++          if (req.req_len >= 0x44) memcpy(&key_cipher, p + 0x40, 4);
++          key_bytes = (req.req_len > 0x48) ? (p + 0x48) : p;
++        }
++
++        if (ssid_len > 0) {
++          if (g_shared && r.powered && r.associated &&
++              r.ssid_len == ssid_len && memcmp(r.ssid, ssid, ssid_len) == 0) {
++            uint32_t eff_addr = 0, eff_mask = 0;
++            trap::net_en0_ipv4(&eff_addr, &eff_mask);
++            LinkChangedData lc{};
++            lc.down = 0;
++            lc.rssi = std::clamp(r.rssi, -100, -20);
++            lc.noise = static_cast<uint16_t>(static_cast<int16_t>(-95));
++            lc.snr = static_cast<uint16_t>(std::max(0, lc.rssi + 95));
++            {
++              shm::Hold hold(g_shared->lock);
++              g_shared->effective_ipv4_addr = eff_addr;
++              g_shared->effective_ipv4_mask = eff_mask;
++              push_assoc_done_locked(1);
++              push_80211_event_locked(kEvtLinkChanged, &lc, sizeof lc);
++              push_dl_event_locked(kKevDlLinkOn);
++              if (eff_addr) push_inet_event_locked(kKevInetNewAddr, eff_addr, eff_mask);
++            }
++            shm::futex_wake_all(&g_shared->event_seq);
++            return Sys::ok();
++          }
++
++          const unsigned is_pmk = (key_cipher == 3 && key_len == 32) ? 1u : 0u;
++          char hdr_buf[192];
++          snprintf(hdr_buf, sizeof hdr_buf,
++                   "auth_lower=%u\nauth_upper=%u\nkey_cipher=%u\nkey_len=%u\nis_pmk=%u\n",
++                   static_cast<unsigned>(auth_lower), static_cast<unsigned>(auth_upper),
++                   static_cast<unsigned>(key_cipher), static_cast<unsigned>(key_len), is_pmk);
++          std::string req_txt = "ssid_hex=" + hex_encode(ssid, ssid_len) + "\n";
++          req_txt += hdr_buf;
++          req_txt += "key_hex=" + hex_encode(key_bytes, key_len) + "\n";
++          write_wifi_req_atomic("/data/ios27/wifi_join.req", req_txt);
++          logf("ikernel: wifi: guest ASSOCIATE type=%d (ssid_len=%u auth_up=%u key_len=%u cipher=%u pmk=%u)",
++               req.req_type, ssid_len, static_cast<unsigned>(auth_upper), key_len, key_cipher, is_pmk);
++          return Sys::ok();
++        }
++      }
++
+       if (g_shared && r.powered && r.associated) {
+         uint32_t eff_addr = 0, eff_mask = 0;
+         trap::net_en0_ipv4(&eff_addr, &eff_mask);
+@@ -869,7 +995,17 @@ Sys handle_set_a80211(const A80211Req& req) {
+       }
+       return Sys::ok();
+     }
+-    case 22:  // DISASSOCIATE
++    case 22: {  // DISASSOCIATE
++      const char* path = "/data/ios27/wifi_disassoc.req";
++      const char* tmp = "/data/ios27/wifi_disassoc.req.tmp";
++      int wfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++      if (wfd >= 0) {
++        write(wfd, "1\n", 2);
++        close(wfd);
++        rename(tmp, path);
++      }
++      return Sys::ok();
++    }
+     case 5:   // POWERSAVE
+     case 28:  // LOCALE
+     case 50:  // COUNTRY_CODE
+diff --git a/tools/fwprep/cache.go b/tools/fwprep/cache.go
+index 15892a1..0782050 100644
+--- a/tools/fwprep/cache.go
++++ b/tools/fwprep/cache.go
+@@ -855,7 +855,8 @@ func selectCodePatches(dir string) {
+ 	replaced.Lock()
+ 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
+ 	replaced.Unlock()
+-	f, err := os.Open(mainCacheFile(dir))
++	mainPath := mainCacheFile(dir)
++	f, err := os.Open(mainPath)
+ 	if err != nil {
+ 		return
+ 	}
+@@ -882,6 +883,12 @@ func selectCodePatches(dir string) {
+ 			replaced.words = map[uint64]uint32{}
+ 			replaced.Unlock()
+ 		}
++	} else if strings.HasSuffix(mainPath, "_x1") {
++		// Uncatalogued arm64e_x1 cache (e.g. iOS 27.3 24C69 / iPhone19,2):
++		// 24B156 arm64e addresses do not apply; GPU host runs unpatched QuartzCore,
++		// while prepareCacheFile (slide/PAuth_LR/CPA) and islandCSSC still run.
++		fmt.Fprintf(os.Stderr, "fwprep: skipping 24B156 code patches for arm64e_x1 cache uuid %s\n", id)
++		activePatches = nil
+ 	}
+ }
+ 
+diff --git a/tools/fwprep/camera.go b/tools/fwprep/camera.go
+index ca0181a..d73ef1f 100644
+--- a/tools/fwprep/camera.go
++++ b/tools/fwprep/camera.go
+@@ -25,6 +25,9 @@ const cameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/D27/
+ // The iPad's (iPad14,1, board J310), which CMCapture itself reads there.
+ const padCameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/J310/AVCaptureSession.plist"
+ 
++// iPhone19,2 (board V63AP, iOS 27.3), which CMCapture reads there.
++const v63CameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/V63/AVCaptureSession.plist"
++
+ // The lens names the app's inventory uses, and what the guest provider makes of each: the stream
+ // byte its open of the kernel's device sends the app (iDroidStream) and the Fig port type its
+ // stream answers (iDroidPortType). "Back Ultra Wide Camera" is the back camera at its widest zoom
+@@ -77,10 +80,18 @@ func cameraCmd(args []string) error {
+ 		}
+ 	}
+ 	root := args[0]
+-	// An iPad root has its own board's profile (and, after this, our D27 copy of it).
+-	path := filepath.Join(root, padCameraProfile)
+-	if _, err := os.Stat(path); os.IsNotExist(err) {
+-		path = filepath.Join(root, cameraProfile)
++	// Prefer a board-specific profile present on this rootfs (preserving our D27 copy for ISP.mediacapture).
++	path := filepath.Join(root, cameraProfile)
++	for _, rel := range []string{padCameraProfile, v63CameraProfile, cameraProfile} {
++		cand := filepath.Join(root, rel)
++		if _, err := os.Stat(cand + ".idroid-original"); err == nil {
++			path = cand
++			break
++		}
++		if _, err := os.Stat(cand); err == nil {
++			path = cand
++			break
++		}
+ 	}
+ 	original := path + ".idroid-original"
+ 	source, err := os.ReadFile(original)
+@@ -111,6 +122,7 @@ func cameraCmd(args []string) error {
+ 	if err = writeCameraFile(target, module); err != nil {
+ 		return err
+ 	}
++	_ = os.Chmod(target, 0755)
+ 	if err = writeCameraFile(path, profile); err != nil {
+ 		return err
+ 	}
+@@ -128,7 +140,7 @@ func cameraCmd(args []string) error {
+ 	// The D27 guest selects robust panorama without a working robust processor.
+ 	// Its high-resolution result then lacks CropRect and Camera crashes on stop.
+ 	// Use the standard assembler for the bridged stream.
+-	if path == filepath.Join(root, cameraProfile) && lenses["Back Camera"].Width > 0 {
++	if path != filepath.Join(root, padCameraProfile) && lenses["Back Camera"].Width > 0 {
+ 		if err = seedCameraPreference(root, "com.apple.act.plist", "robustPano.enable", false); err != nil {
+ 			return err
+ 		}
+@@ -176,9 +188,9 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
+ 		seen[name] = true
+ 		multi, _ := device["MultiStream"].(map[string]any)
+ 		presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
+-		if len(presets) == 0 && name == ultraWideCamera {
+-			// D27's ultra wide device has no presets of its own (an S24 Ultra's firmware): it
+-			// takes the back camera's names, each set to this lens's own format below.
++		if len(presets) == 0 && len(backPresets) > 0 {
++			// A board's ultra-wide or front device may delegate presets to an external plist:
++			// inherit the back camera's preset names, each set to this lens's own format below.
+ 			presets = map[string]any{}
+ 			for p := range backPresets {
+ 				presets[p] = map[string]any{}
+@@ -211,6 +223,23 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
+ 			presets[p] = map[string]any{"DeviceFormat": f, "MinFrameRate": 15, "MaxFrameRate": 30}
+ 		}
+ 		device["stillImageNoiseReductionAndFusionScheme"] = 0
++		for _, dk := range []string{
++			"deviceInfoBase",
++			"geometricDistortionCorrection",
++			"GeometricDistortionCorrectionExpandsImageDimensions",
++			"quadraQSubProcessingSupported",
++			"ispMBNRSupported",
++			"visionDataDeliverySupported",
++			"sphereModeStillActivePreviewSupported",
++			"ContinuousAutoFocusTracking120FPSSupported",
++			"ContinuousAutoFocusTrackingSupported",
++		} {
++			delete(device, dk)
++		}
++		if name == "Back Camera" {
++			device["hasFlash"] = true
++			device["hasTorch"] = true
++		}
+ 		device["MultiStream"] = map[string]any{"AVCaptureSessionPresets": presets, "AVCaptureDeviceFormats": formats,
+ 			"FigCaptureStreamFormats": map[string]any{format: map[string]any{"SensorWidth": lens.Width, "SensorHeight": lens.Height, "MaxFrameRate": 30}}}
+ 		if lens.HasAutoFocus != nil {
+@@ -257,13 +286,44 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
+ 			"smartCameraSupported", "softISPSupported",
+ 			"livePhotoVitalityScoringSupported", "objectDetectionSupported",
+ 			"faceTrackingSupported",
++			"SecureIndicatorEnforcementSupported",
++			"HEVCPreferred",
++			"ProResSupported",
++			"10BitVideoHDRSupportedForProRes",
++			"AppleLogSupportedForProRes",
++			"AppleLog2SupportedForProRes",
++			"CinematicVideoWithoutEmbeddedDepthSupported",
++			"LensSmudgeDetectionSupported",
++			"wideColorSupported",
++			"singleFrameHighlightRecoverySupported",
++			"lowlightSingleFrameHighlightRecoverySupported",
++			"VideoStabilizationAdaptiveOverscanSupported",
++			"PreviewRegistrationExcludeStaticComponentFromAlignmentShiftsEnabled",
++			"DICOMCaptureSupported",
+ 		} {
+ 			if _, ok := common[k]; ok {
+ 				common[k] = false
+ 			}
+ 		}
+-		if _, ok := common["SemanticRenderingVersion"]; ok {
+-			common["SemanticRenderingVersion"] = 0
++		for _, zk := range []string{
++			"SemanticRenderingVersion",
++			"SmartStyleRenderingVersion",
++			"TextureStyleRenderingVersion",
++			"SubjectRelightingPreviewVersion",
++			"SWFRVersion",
++			"DCProcessorVersion",
++		} {
++			if _, ok := common[zk]; ok {
++				common[zk] = 0
++			}
++		}
++		for _, delk := range []string{
++			"DepthDataDeliveryConfigurations",
++			"SupportedSemanticSegmentationMatteURNs",
++			"PreviewRegistrationType",
++			"PhotoProcessingTimeRangesInMS",
++		} {
++			delete(common, delk)
+ 		}
+ 	}
+ 	return plist.Marshal(profile, plist.BinaryFormat)
+diff --git a/tools/fwprep/data.go b/tools/fwprep/data.go
+index 9b5fe59..2d0beb7 100644
+--- a/tools/fwprep/data.go
++++ b/tools/fwprep/data.go
+@@ -22,7 +22,8 @@ import (
+ // a root that has booted (scripts/prepare-data.sh runs it before every boot from a
+ // computer): what the system has made since is kept, except where it says otherwise.
+ // lockscreen leaves the phone's lock screen as the firmware has it.
+-func prepareData(root, ikernel string, lockscreen bool) error {
++// runSetup leaves com.apple.purplebuddy.plist uncompleted so iOS Setup Assistant runs on first boot.
++func prepareData(root, ikernel string, lockscreen, runSetup bool) error {
+ 	v := filepath.Join(root, "private/var")
+ 	// The xART gigalocker SEP makes at restore, named after the platform UUID (gethostuuid).
+ 	if err := os.MkdirAll(filepath.Join(root, "private/xarts"), 0o755); err != nil {
+@@ -67,12 +68,15 @@ func prepareData(root, ikernel string, lockscreen bool) error {
+ 	// The Setup Assistant has run: what a device looks like after its first-boot setup
+ 	// (SetupDone and friends in com.apple.purplebuddy), so SpringBoard goes to the Home
+ 	// Screen instead of launching Setup. ForceNoBuddy is the firmware's own switch for the
+-	// mini buddies an update would queue. Written every time (the migrators rewrite this file).
+-	if err := writePlist(filepath.Join(v, "mobile/Library/Preferences/com.apple.purplebuddy.plist"), map[string]any{
+-		"SetupDone": true, "SetupFinishedAllSteps": true, "SetupState": "SetupUsingAssistant", "SetupVersion": 11,
+-		"ForceNoBuddy": true, "SetupLastExit": time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), "setupMigratorVersion": 13,
+-		"HSA2UpgradeMiniBuddy3Ran": true, "PaymentMiniBuddy4Ran": true, "Language": "en-US", "Locale": "en_US"}); err != nil {
+-		return err
++	// mini buddies an update would queue. Written every time (the migrators rewrite this file),
++	// unless runSetup is requested on iPhone/iPad.
++	if !runSetup || isWatch(root) {
++		if err := writePlist(filepath.Join(v, "mobile/Library/Preferences/com.apple.purplebuddy.plist"), map[string]any{
++			"SetupDone": true, "SetupFinishedAllSteps": true, "SetupState": "SetupUsingAssistant", "SetupVersion": 11,
++			"ForceNoBuddy": true, "SetupLastExit": time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), "setupMigratorVersion": 13,
++			"HSA2UpgradeMiniBuddy3Ran": true, "PaymentMiniBuddy4Ran": true, "Language": "en-US", "Locale": "en_US"}); err != nil {
++			return err
++		}
+ 	}
+ 	// A watch's setup is pairing with a phone, which there is none of here. ForceNoBuddy in
+ 	// com.apple.nanobuddy is the firmware's own switch for it ("PSSetupAssistantNeedsToRun
+@@ -93,9 +97,8 @@ func prepareData(root, ikernel string, lockscreen bool) error {
+ 	if err := os.MkdirAll(managed, 0o755); err != nil {
+ 		return err
+ 	}
+-	// The glass clock can disappear when Notification Centre settles, even with
+-	// software rendering. Use SpringBoard's plain time style on both surfaces.
+-	prefs := map[string]any{"SBDisallowGlassTime": true}
++	// Enable full iOS 27.3 Liquid Glass Lock Screen time on hardware GPU backboardd.
++	prefs := map[string]any{"SBDisallowGlassTime": false}
+ 	if !lockscreen {
+ 		prefs["SBDontLockEver"] = true
+ 	}
+@@ -109,7 +112,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
+ 	// without VK_EXT_attachment_feedback_loop_layout cannot, and the display shows its 10-bit
+ 	// words as 8-bit ones. Also written by the app at every boot (GuestFiles.java), for a
+ 	// Data volume made before.
+-	if err := writePlist(filepath.Join(managed, ".GlobalPreferences.plist"), map[string]any{"CAEnableDeepFramebuffer": false}); err != nil {
++	if err := writePlist(filepath.Join(managed, ".GlobalPreferences.plist"), map[string]any{"CAEnableDeepFramebuffer": false, "CADeviceUseCIF10": false}); err != nil {
+ 		return err
+ 	}
+ 	// The privacy indicators (the camera's and the microphone's dots) are Core Animation's own
+@@ -118,7 +121,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
+ 	// display pipe, none of which is here, so SpringBoard's first commit throws "Invalid
+ 	// indicator name Camera". The firmware's own switch for it, CAEnableMedina in
+ 	// com.apple.coreanimation, keeps them Core Animation's; a chip without Medina has none to turn off.
+-	if err := writePlist(filepath.Join(managed, "com.apple.coreanimation.plist"), map[string]any{"CAEnableMedina": false}); err != nil {
++	if err := writePlist(filepath.Join(managed, "com.apple.coreanimation.plist"), map[string]any{"CAEnableMedina": false, "CADeviceUseCIF10": false}); err != nil {
+ 		return err
+ 	}
+ 	if err := stageSystemApps(root); err != nil {
+@@ -562,6 +565,7 @@ func dataCmd(args []string) error {
+ 	root := fl.String("root", "", "the root")
+ 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
+ 	lockscreen := fl.Bool("lockscreen", false, "keep the phone's lock screen")
++	setup := fl.Bool("setup", false, "run iOS Setup Assistant on first boot")
+ 	fl.Parse(args)
+ 	if *root == "" || fl.NArg() != 0 {
+ 		usage()
+@@ -573,7 +577,7 @@ func dataCmd(args []string) error {
+ 	if *ikernel == "" {
+ 		usage()
+ 	}
+-	if err := prepareData(*root, *ikernel, *lockscreen); err != nil {
++	if err := prepareData(*root, *ikernel, *lockscreen, *setup); err != nil {
+ 		return err
+ 	}
+ 	clearSetAside(*root)
+diff --git a/tools/fwprep/identity.go b/tools/fwprep/identity.go
+index 761ff86..e7f8917 100644
+--- a/tools/fwprep/identity.go
++++ b/tools/fwprep/identity.go
+@@ -29,6 +29,10 @@ var panels = map[string][3]int{
+ 	// iPhone Duo: the outer panel, the one the device tree's display0 (surface-type 1) and
+ 	// MobileGestalt's main screen describe. The inner one is panels2's.
+ 	"iPhone19,4": {1398, 2034, 460},
++	// Xiaomi 14 native LTPO panel for iPhone19,2 (v63ap, iOS 27.3 24C69).
++	// +6 px height headroom (2670 -> 2676, 2676 % 6 == 0) so hardware HWC crops top 6 px 1:1
++	// to center Dynamic Island & Status Bar right on Xiaomi 14's camera cutout.
++	"iPhone19,2": {1200, 2676, 460},
+ }
+ 
+ // The second built-in panel of a device that has one, at the first one's density: an iPhone
+@@ -43,12 +47,13 @@ var bootArgs = map[string]string{"iPhone19,4": "display-support=3"}
+ 
+ // The CPU subtype of the firmwares built for another than arm64e (2): an iPhone Duo's is
+ // arm64e_x1 (12), as its binaries' headers and its shared cache say.
+-var cpuSubtypes = map[string]int{"iPhone19,4": 12}
++var cpuSubtypes = map[string]int{"iPhone19,4": 12, "iPhone19,2": 12}
+ 
+ // The kernel's version string of the firmwares whose kernel is not the phone's T8110 one
+ // (kernel/identity.h has that as its default), from the kernelcache of the same IPSW.
+ var kernVersions = map[string]string{
+ 	"iPhone19,4": "Darwin Kernel Version 27.2.0: Tue Oct 13 23:50:12 PDT 2026; root:xnu-13432.52.2~7/RELEASE_ARM64_T8160",
++	"iPhone19,2": "Darwin Kernel Version 27.3.0: Thu Dec 10 00:00:00 PST 2026; root:xnu-13432.60.1~1/RELEASE_ARM64_T8160",
+ }
+ 
+ // writeIdentity writes or removes the identity beside the registry in dir, which is
+diff --git a/tools/fwprep/install.go b/tools/fwprep/install.go
+index f980351..4c0245d 100644
+--- a/tools/fwprep/install.go
++++ b/tools/fwprep/install.go
+@@ -60,6 +60,8 @@ var firmwares = map[string]firmwareSet{
+ 	"iPad14,1": {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, "", 0, "DeviceTree.j310ap.im4p", 40079},
+ 	// iPhone Duo (V68AP, T8160): iOS 27.2.1 (24B91034), its own build, laid out as the phone's.
+ 	duoDevice: {13445557143, "141-28898-100.dmg.aea", 9529458688, "141-28400-104.dmg.aea", 2415919104, "", 0, "DeviceTree.v68ap.im4p", 74522},
++	// iPhone 18 / 19,2 (V63AP): iOS 27.3 (24C69), arm64e_x1.
++	"iPhone19,2": {14086689919, "141-81742-101.dmg.aea", 9797894144, "141-80755-108.dmg.aea", 2483027968, "", 0, "DeviceTree.v63ap.im4p", 69410},
+ }
+ 
+ // members are what install reads of the firmware's IPSW, the device tree first; the
+@@ -133,6 +135,8 @@ func install(args []string) error {
+ 	socket := fl.String("local-ipsw-socket", "", "private Unix socket for IPSW descriptor")
+ 	keep := fl.Bool("keep", false, "keep the images afterwards")
+ 	device := fl.String("device", phoneDevice, "the device the firmware is for")
++	lockscreen := fl.Bool("lockscreen", false, "keep the phone's lock screen")
++	setup := fl.Bool("setup", false, "run iOS Setup Assistant on first boot")
+ 	fl.Parse(args)
+ 	if *firmware == "" || *root == "" || *ikernel == "" {
+ 		usage()
+@@ -297,7 +301,7 @@ func install(args []string) error {
+ 			return fmt.Errorf("macOS data volume: %w", err)
+ 		}
+ 	} else {
+-		if err := prepareData(*root, *ikernel, false); err != nil {
++		if err := prepareData(*root, *ikernel, *lockscreen, *setup); err != nil {
+ 			return fmt.Errorf("data volume: %w", err)
+ 		}
+ 	}
+diff --git a/tools/fwprep/launchd.go b/tools/fwprep/launchd.go
+index 6d3fa40..3c9f899 100644
+--- a/tools/fwprep/launchd.go
++++ b/tools/fwprep/launchd.go
+@@ -15,7 +15,7 @@ import (
+ // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
+ // launchdCoreKeepLabels changes so existing roots automatically re-prune from
+ // launchd.plist.orig on the next `fwprep data`.
+-const launchdPruneVersion = "p1-2-v24\n"
++const launchdPruneVersion = "p1-2-v27\n"
+ 
+ // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
+ // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
+@@ -74,6 +74,12 @@ var launchdDisabledLabels = []string{
+ 	"com.apple.driverkitd",
+ 	"com.apple.appleh13camerad",
+ 	"com.apple.dietappleh13camerad",
++	"com.apple.appleh16camerad",
++	"com.apple.dietapplecamerad",
++	"com.apple.dietappleh16camerad",
++	"com.apple.fairplaydeviceidentityd",
++	"com.apple.gpsd",
++	"com.apple.threadradiod",
+ 	"com.apple.uarpassetmanagerd",
+ 	"com.apple.uarpd",
+ 	"com.apple.uarphidd",
+@@ -92,6 +98,8 @@ var launchdDisabledLabels = []string{
+ 	"com.apple.caraccessoryd",
+ 	"com.apple.dockaccessoryd",
+ 	"com.apple.nfcd",
++	"com.apple.bluetoothd",
++	"com.apple.BTServer",
+ 
+ 	// OTA / crash reporters / daemons that immediately brk on unsupported host features.
+ 	"com.apple.OTACrashCopier",
+@@ -121,6 +129,8 @@ var launchdDisabledLabels = []string{
+ 	"com.apple.proactiveeventtrackerd",
+ 	"com.apple.Maps.geocorrectiond",
+ 	"com.apple.ap.adprivacyd",
++	"com.apple.ap.promotedcontentd",
++	"com.apple.promotedcontentd",
+ 
+ 	// Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
+ 	"com.apple.contextstored",
+@@ -218,6 +228,7 @@ var launchdDisabledLabels = []string{
+ 	"com.apple.contacts.postersyncd",
+ 	"com.apple.contacts.donation-agent",
+ 	"com.apple.assetsd.nebulad",
++	"com.apple.fileindexerd",
+ }
+ 
+ // iOS 和 iPadOS 按需启动账户相关服务，手表仍沿用原有的禁用策略。
+diff --git a/tools/fwprep/registry.go b/tools/fwprep/registry.go
+index b2803b9..2dc9d0f 100644
+--- a/tools/fwprep/registry.go
++++ b/tools/fwprep/registry.go
+@@ -223,7 +223,7 @@ type regNode struct {
+ var fills = map[string][]byte{
+ 	"serial-number":           []byte("F2LXJ0NN0D27\x00"),
+ 	"mlb-serial-number":       []byte("C07D27000000000AB\x00"),
+-	"region-info":             []byte("CH/A\x00"),
++	"region-info":             []byte("VN/A\x00"),
+ 	"model-number":            []byte("MPUX3\x00"),
+ 	"regulatory-model-number": []byte("A2649\x00"),
+ 	"config-number":           make([]byte, 16),
+@@ -308,6 +308,17 @@ var duoFills = map[string][]byte{
+ 	"board-id":                u32(0x0E),
+ }
+ 
++// iPhone19,2 (V63AP, iOS 27.3 24C69): T8160 (chip-id 0x8160) on board 0x0A.
++var v63apFills = map[string][]byte{
++	"serial-number":           []byte("F2LXJ0NN0V63\x00"),
++	"mlb-serial-number":       []byte("C07V63000000000AB\x00"),
++	"region-info":             []byte("VN/A\x00"),
++	"model-number":            []byte("MV633\x00"),
++	"regulatory-model-number": []byte("A3442\x00"),
++	"chip-id":                 u32(0x8160),
++	"board-id":                u32(0x0A),
++}
++
+ var deviceFills map[string][]byte
+ var deviceAdded map[string][]kv
+ 
+@@ -426,6 +437,9 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
+ 	if cstr(m) == duoDevice {
+ 		deviceFills = duoFills
+ 	}
++	if cstr(m) == "iPhone19,2" {
++		deviceFills = v63apFills
++	}
+ 	tree := dtToNodes(dt, id)
+ 	// Only services the kernel implements (or that are harmless when present) are published:
+ 	// a published service sends its clients down the hardware path.
+@@ -578,7 +592,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
+ 	// display-subsystem and ext-display-subsystem nodes and, in each process that asks for the
+ 	// main display (SpringBoard, backboardd, ...), waits until as many framebuffers are
+ 	// published or a timeout passes: there the pipe made the Home Screen come about 20 s later.
+-	if cstr(m) == duoDevice {
++	if cstr(m) == duoDevice || cstr(m) == "iPhone19,2" {
+ 		drop(tree, "dispext0")
+ 	}
+ 	// Display: a framebuffer service on each of the DeviceTree's built-in display pipes, where

@@ -1,0 +1,26 @@
+# Apple IPSW & repacked EROFS / DSU images (>100 MB, never commit to Git)
+*.ipsw
+*.img
+*.zip
+*.aea
+*.tar
+
+# Extracted partition workspaces & downloaded toolchains
+/work/
+/tools/
+/downloads/
+
+# Personal device logs (contain live Wi-Fi SSIDs, BSSIDs, carrier IPs, etc.)
+/device_logs/
+/device_logs_*/
+*.log
+
+# Intermediate CMake / Go / Java build directories & local debug keystores
+/native/build/ikernel-cmake/
+/native/build/fwprep-work/
+/launcher/build/
+/launcher/*.jks
+
+# OS / Editor metadata
+.DS_Store
+Thumbs.db
